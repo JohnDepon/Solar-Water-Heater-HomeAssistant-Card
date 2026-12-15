@@ -1,7 +1,7 @@
 # Solar Water Heater Card
 
 [![hacs_badge](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://hacs.xyz/)
-[![version](https://img.shields.io/badge/version-v1.0.1-blue.svg)](https://github.com/JohnDepon/Solar-Water-Heater-HomeAssistant-Card/releases)
+[![version](https://img.shields.io/badge/version-v1.0.2-blue.svg)](https://github.com/JohnDepon/Solar-Water-Heater-HomeAssistant-Card/releases)
 [![license](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 A Lovelace card for Home Assistant that shows a whole solar water heater, animated and updating live:
@@ -73,7 +73,10 @@ collector_boiler_delta: 2
 | `orientation` | `horizontal` | `horizontal` (round tank lying down) or `vertical` |
 | `shower_volume` | `40` | Litres of mixed water used by one shower |
 | `shower_temp` | `40` | Temperature at the shower head (°C) |
-| `cold_water_temp` | `15` | Mains water temperature (°C) |
+| `cold_water_entity` | `water_in` | Sensor for the mains water temperature. If not set, the `water_in` sensor is used |
+| `cold_water_mode` | `lowest` | `lowest`: the lowest reading of that sensor over the last `cold_water_hours`, taken from Home Assistant's history. `current`: its current reading |
+| `cold_water_hours` | `24` | Period to search for the lowest reading (hours) |
+| `cold_water_temp` | `15` | Fallback mains temperature (°C), used only when the sensor has no reading |
 | `max_showers_icons` | `8` | Most person icons to draw |
 | `heater_entity` | – | Electric heater entity (optional). Shown as on when it is `on`, or when a numeric entity such as a power sensor is above 0. For a power sensor the card also shows the value, e.g. "On · 2000 W" |
 | `collector_flow_delta` | `3` | The collector counts as heating the boiler when `collector_out − collector_in` is at least this (°C) |
@@ -121,9 +124,17 @@ V_mixed = V_zone × (T_zone − T_cold) / (T_shower − T_cold)
 showers = Σ V_mixed / shower_volume
 ```
 
-Zones below the shower temperature count as not usable, so the estimate errs on the low side. The big number is the whole number of showers, and the value in brackets is the exact figure.
+`T_cold` is the mains water temperature (see below). Zones below the shower temperature count as not usable, so the estimate errs on the low side. The big number is the whole number of showers, and the value in brackets is the exact figure.
 
 Stored energy is `Σ V_zone × 4.186 kJ/(kg·K) × (T_zone − T_cold)`, measured against the mains temperature.
+
+### Mains water temperature
+
+The mains temperature changes a lot over the year, and it changes the result: the colder the mains water, the more hot water each shower needs. With 60 °C water in the tank, a 40 °C shower is about 56 % hot water when the mains is 15 °C, 62 % at 8 °C, and only 33 % at 30 °C.
+
+The card therefore measures it. The *Water in* sensor sits on the inlet pipe next to the boiler. It only reads the true mains temperature while water flows; between draws the pipe warms up from the boiler or the sun. Every hot water draw pulls fresh mains water past the sensor, so the **lowest reading over the last 24 hours** is a good measure of the mains temperature, and it follows the seasons. The card reads this from Home Assistant's history, so it is right straight after a page reload.
+
+The value in use is shown under "Water @ 40 °C" and in the note at the bottom of the card, along with where it came from. If your mains sensor reads the true temperature all the time (for example on a buried pipe or at the water meter), choose it as `cold_water_entity` and set `cold_water_mode: current`.
 
 ## License
 

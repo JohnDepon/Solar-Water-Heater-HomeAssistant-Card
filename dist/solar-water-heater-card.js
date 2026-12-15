@@ -6,7 +6,7 @@
  * No external dependencies – plain Web Components, works with HACS.
  */
 
-const CARD_VERSION = "1.0.1";
+const CARD_VERSION = "1.0.2";
 const CARD_TAG = "solar-water-heater-card";
 const EDITOR_TAG = "solar-water-heater-card-editor";
 
@@ -16,7 +16,9 @@ const DEFAULTS = {
   orientation: "horizontal", // horizontal | vertical
   shower_volume: 40, // litres of mixed water per shower
   shower_temp: 40, // °C at the shower head
-  cold_water_temp: 15, // °C mains water
+  cold_water_temp: 15, // °C mains water – fallback only, when no sensor reading is available
+  cold_water_mode: "lowest", // lowest (lowest reading in the last cold_water_hours) | current
+  cold_water_hours: 24,
   collector_flow_delta: 3, // °C (collector out - in) to consider the loop circulating
   collector_boiler_reference: "none", // none | boiler_top | boiler_mid_high | boiler_mid_low | boiler_bottom | average
   collector_boiler_delta: 2, // °C collector out must exceed the reference boiler zone by
@@ -90,15 +92,16 @@ const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
  * Each zone hotter than the shower temperature is mixed with cold mains water
  * down to the shower temperature: V_mix = V_zone · (T_zone − T_cold) / (T_shower − T_cold).
  */
-function computeModel(temps, cfg) {
+function computeModel(temps, cfg, coldTemp) {
   const fr = zoneFractions(cfg.orientation, 4);
-  const Tc = Number(cfg.cold_water_temp);
+  const Tc = coldTemp !== undefined && coldTemp !== null ? coldTemp : Number(cfg.cold_water_temp);
   const Ts = Number(cfg.shower_temp);
   const zones = ZONES.map((z, i) => {
     const T = temps[z.key];
     const vol = cfg.capacity * fr[i];
     const hot = T !== null && T >= Ts;
-    const mixed = hot && Ts > Tc ? (vol * (T - Tc)) / (Ts - Tc) : 0;
+    // If the mains water is as warm as the shower itself, hot water can't be stretched: use it as is.
+    const mixed = !hot ? 0 : Ts - Tc > 0.5 ? (vol * (T - Tc)) / (Ts - Tc) : vol;
     const kwh = T !== null ? Math.max(0, (vol * 4.186 * (T - Tc)) / 3600) : 0;
     return { ...z, T, vol, hot, mixed, kwh, frac: fr[i] };
   });
@@ -115,6 +118,7 @@ function computeModel(temps, cfg) {
     hotVol,
     hotPct: cfg.capacity ? (hotVol / cfg.capacity) * 100 : 0,
     showersExact,
+    coldTemp: Tc,
     showers: Math.floor(showersExact + 1e-9),
     kwh: zones.reduce((s, z) => s + z.kwh, 0),
     hasData: known.length > 0,
@@ -173,7 +177,7 @@ class SolarWaterHeaterCard extends HTMLElement {
   setConfig(config) {
     if (!config) throw new Error("Invalid configuration");
     this._config = { ...DEFAULTS, ...config };
-    for (const k of ["capacity", "shower_volume", "shower_temp", "cold_water_temp", "collector_flow_delta", "collector_boiler_delta", "water_flow_delta", "max_showers_icons"]) {
+    for (const k of ["capacity", "shower_volume", "shower_temp", "cold_water_temp", "cold_water_hours", "collector_flow_delta", "collector_boiler_delta", "water_flow_delta", "max_showers_icons"]) {
       this._config[k] = Number(this._config[k]);
       if (Number.isNaN(this._config[k])) this._config[k] = DEFAULTS[k];
     }
@@ -186,6 +190,69 @@ class SolarWaterHeaterCard extends HTMLElement {
     this._hass = hass;
     if (!this._built) this._build();
     this._update();
+    this._refreshColdHistory();
+  }
+
+  /* ---------------------------------------------------- mains temperature */
+
+  _coldEntity() {
+    return this._config.cold_water_entity || this._config.water_in || null;
+  }
+
+  _toC(v, id) {
+    const st = this._hass && this._hass.states[id];
+    const unit = st && st.attributes && st.attributes.unit_of_measurement;
+    return unit === "°F" ? ((v - 32) * 5) / 9 : v;
+  }
+
+  // Lowest reading of the mains sensor over the last N hours, from the recorder.
+  async _refreshColdHistory() {
+    const c = this._config;
+    const id = this._coldEntity();
+    if (!id || c.cold_water_mode !== "lowest" || !this._hass || typeof this._hass.callWS !== "function") return;
+    const now = Date.now();
+    const key = `${id}|${c.cold_water_hours}`;
+    if (this._coldFetch && this._coldFetch.key === key && now - this._coldFetch.t < 10 * 60 * 1000) return;
+    this._coldFetch = { key, t: now };
+    try {
+      const res = await this._hass.callWS({
+        type: "history/history_during_period",
+        start_time: new Date(now - c.cold_water_hours * 3600 * 1000).toISOString(),
+        end_time: new Date(now).toISOString(),
+        entity_ids: [id],
+        minimal_response: true,
+        no_attributes: true,
+        significant_changes_only: false,
+      });
+      let min = null;
+      for (const p of (res && res[id]) || []) {
+        const v = parseFloat(p.s !== undefined ? p.s : p.state);
+        if (Number.isNaN(v)) continue;
+        const cv = this._toC(v, id);
+        if (min === null || cv < min) min = cv;
+      }
+      this._coldHist = { key, min };
+    } catch (e) {
+      this._coldHist = { key, min: null };
+    }
+    this._update();
+  }
+
+  // Returns { temp, source } for the mains water temperature.
+  _coldWater() {
+    const c = this._config;
+    const id = this._coldEntity();
+    const current = id ? this._tempOf(id) : null;
+    if (id && c.cold_water_mode === "lowest") {
+      const hist = this._coldHist && this._coldHist.key === `${id}|${c.cold_water_hours}` ? this._coldHist.min : null;
+      const vals = [hist, current].filter((v) => v !== null && v !== undefined);
+      if (vals.length) {
+        return { temp: Math.min(...vals), source: hist !== null ? `lowest in ${c.cold_water_hours} h` : "current reading, history unavailable" };
+      }
+    } else if (id && current !== null) {
+      return { temp: current, source: "current reading" };
+    }
+    return { temp: c.cold_water_temp, source: "fallback value" };
   }
 
   getCardSize() {
@@ -199,7 +266,10 @@ class SolarWaterHeaterCard extends HTMLElement {
   /* --------------------------------------------------------------- state */
 
   _temp(key) {
-    const id = this._config[key];
+    return this._tempOf(this._config[key]);
+  }
+
+  _tempOf(id) {
     if (!id || !this._hass) return null;
     const st = this._hass.states[id];
     if (!st) return null;
@@ -421,6 +491,7 @@ class SolarWaterHeaterCard extends HTMLElement {
           <div class="stat">
             <div class="stat-label" data-ref="mix-label">Water @ ${c.shower_temp}°C</div>
             <div class="stat-val" data-ref="mixed">—</div>
+            <div class="stat-note" data-ref="mains"></div>
           </div>
           <div class="stat">
             <div class="stat-label">Hot share (≥${c.shower_temp}°C)</div>
@@ -476,7 +547,8 @@ class SolarWaterHeaterCard extends HTMLElement {
       return null;
     });
 
-    const m = computeModel(t, c);
+    const cold = this._coldWater();
+    const m = computeModel(t, c, cold.temp);
 
     // boiler gradient & bands
     const cols = filled.map(tempColor);
@@ -589,6 +661,8 @@ class SolarWaterHeaterCard extends HTMLElement {
     r.people.innerHTML = people;
 
     r.mixed.textContent = m.hasData ? `${Math.round(m.mixedTotal)} L` : "—";
+    r.mains.textContent = `mixed with ${fmt(cold.temp)} °C mains`;
+    r.mains.title = `Mains temperature: ${cold.source}`;
     r.hotpct.textContent = m.hasData ? `${Math.round(m.hotPct)} %` : "—";
     r.hotvol.textContent = m.hasData ? ` · ${Math.round(m.hotVol)} L` : "";
     r.hotbar.style.width = `${clamp(m.hotPct, 0, 100)}%`;
@@ -598,7 +672,7 @@ class SolarWaterHeaterCard extends HTMLElement {
     r.kwh.textContent = m.hasData ? `${fmt(m.kwh, 2)} kWh` : "—";
     r.wdelta.textContent = wDelta === null ? "—" : `${wDelta >= 0 ? "+" : ""}${fmt(wDelta)} °C`;
     r.cdelta.textContent = colDelta === null ? "—" : `${colDelta >= 0 ? "+" : ""}${fmt(colDelta)} °C`;
-    r.footnote.textContent = `Shower = ${c.shower_volume} L at ${c.shower_temp} °C, mains ${c.cold_water_temp} °C. Zone volumes for a ${c.orientation} ${c.capacity} L tank: ${m.zones
+    r.footnote.textContent = `Shower = ${c.shower_volume} L at ${c.shower_temp} °C, mains ${fmt(cold.temp)} °C (${cold.source}). Zone volumes for a ${c.orientation} ${c.capacity} L tank: ${m.zones
       .map((z) => Math.round(z.vol))
       .join(" / ")} L.`;
   }
@@ -704,6 +778,7 @@ const STYLES = `
   .stat-val { font-size: 1.15em; font-weight: 600; color: var(--primary-text-color); margin-top: 2px; transition: color 1.5s; }
   .stat-big { font-size: 2em; font-weight: 700; line-height: 1.1; color: var(--primary-text-color); }
   .stat-sub { font-size: .45em; font-weight: 500; color: var(--secondary-text-color); }
+  .stat-note { font-size: .72em; color: var(--secondary-text-color); margin-top: 2px; }
   .stat-sub2 { font-size: .7em; font-weight: 500; color: var(--secondary-text-color); white-space: nowrap; }
   .people { display:flex; flex-wrap:wrap; align-items:center; gap:2px; margin-top:2px; }
   .person { width: 22px; height: 22px; }
@@ -802,8 +877,37 @@ const EDITOR_SCHEMA = [
           },
           { name: "shower_volume", selector: num(5, 300, 1, "L") },
           { name: "shower_temp", selector: num(25, 60, 0.5, "°C") },
-          { name: "cold_water_temp", selector: num(0, 35, 0.5, "°C") },
           { name: "max_showers_icons", selector: num(1, 20, 1) },
+        ],
+      },
+    ],
+  },
+  {
+    type: "expandable",
+    flatten: true,
+    name: "",
+    title: "Mains water temperature",
+    icon: "mdi:water-thermometer",
+    schema: [
+      { name: "cold_water_entity", selector: ENTITY_SEL },
+      {
+        name: "cold_water_mode",
+        selector: {
+          select: {
+            mode: "dropdown",
+            options: [
+              { value: "lowest", label: "Lowest reading over the period below (recommended)" },
+              { value: "current", label: "Current reading" },
+            ],
+          },
+        },
+      },
+      {
+        type: "grid",
+        name: "",
+        schema: [
+          { name: "cold_water_hours", selector: num(1, 168, 1, "h") },
+          { name: "cold_water_temp", selector: num(0, 40, 0.5, "°C") },
         ],
       },
     ],
@@ -873,7 +977,10 @@ const LABELS = {
   orientation: "Tank orientation",
   shower_volume: "Water per shower (mixed)",
   shower_temp: "Shower temperature",
-  cold_water_temp: "Mains (cold) water temperature",
+  cold_water_entity: "Mains temperature sensor (default: Water in)",
+  cold_water_mode: "Use",
+  cold_water_hours: "Period",
+  cold_water_temp: "Fallback when no reading",
   max_showers_icons: "Max person icons",
   heater_entity: "Heater entity (switch, binary sensor or power sensor)",
   collector_flow_delta: "Heating when collector out − in ≥",
