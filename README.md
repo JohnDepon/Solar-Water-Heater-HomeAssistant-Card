@@ -1,7 +1,7 @@
 # Solar Water Heater Card
 
 [![hacs_badge](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://hacs.xyz/)
-[![version](https://img.shields.io/badge/version-v1.0.0-blue.svg)](https://github.com/JohnDepon/Solar-Water-Heater-HomeAssistant-Card/releases)
+[![version](https://img.shields.io/badge/version-v1.0.1-blue.svg)](https://github.com/JohnDepon/Solar-Water-Heater-HomeAssistant-Card/releases)
 [![license](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 A Lovelace card for Home Assistant that shows a whole solar water heater, animated and updating live:
@@ -9,9 +9,10 @@ A Lovelace card for Home Assistant that shows a whole solar water heater, animat
 - A **stratified boiler** (4 temperature zones) whose water color follows the temperature, from deep blue (cold) to red (hot). It has bubbles rising in hot zones and a moving "thermocline" wave where the hot layer ends.
 - **Flow lines** for the collector loop (collector out → boiler → collector in) and the water lines (mains in → boiler → house). Each pipe is colored by its temperature, and the flow animation runs while circulation or a hot water draw is detected.
 - A **solar collector** that glows with its outlet temperature, plus **outside temperatures** (sun and shade).
+- An optional **electric heating element** inside the boiler. It glows and gives off bubbles while the entity you choose is on.
 - A **shower estimate**: how many people can take an average shower with the water in the tank right now. Also shown: usable water at shower temperature, the hot share of the tank, the average temperature, stored energy (kWh), collector ΔT and water ΔT.
 
-| Sunny, heating | Evening, idle |
+| Sunny, solar heating | Evening, electric heater on |
 | --- | --- |
 | ![dark](images/preview-dark.png) | ![light](images/preview-light.png) |
 
@@ -53,6 +54,10 @@ boiler_mid_low: sensor.tasmota_solar_water_heater_ds18b20_7_temperature
 boiler_bottom: sensor.tasmota_solar_water_heater_ds18b20_8_temperature
 outside_sun: sensor.tasmota_solar_water_heater_ds18b20_9_temperature
 outside_shade: sensor.tasmota_solar_water_heater_ds18b20_10_temperature
+heater_entity: switch.boiler_heater
+collector_flow_delta: 3
+collector_boiler_reference: boiler_top
+collector_boiler_delta: 2
 ```
 
 ### Options
@@ -70,12 +75,23 @@ outside_shade: sensor.tasmota_solar_water_heater_ds18b20_10_temperature
 | `shower_temp` | `40` | Temperature at the shower head (°C) |
 | `cold_water_temp` | `15` | Mains water temperature (°C) |
 | `max_showers_icons` | `8` | Most person icons to draw |
-| `collector_flow_delta` | `3` | The collector loop counts as circulating when `collector_out − collector_in` is at least this (°C) |
+| `heater_entity` | – | Electric heater entity (optional). Shown as on when it is `on`, or when a numeric entity such as a power sensor is above 0. For a power sensor the card also shows the value, e.g. "On · 2000 W" |
+| `collector_flow_delta` | `3` | The collector counts as heating the boiler when `collector_out − collector_in` is at least this (°C) |
+| `collector_boiler_reference` | `none` | Also require collector out to be warmer than this boiler zone: `none`, `boiler_top`, `boiler_mid_high`, `boiler_mid_low`, `boiler_bottom` or `average` |
+| `collector_boiler_delta` | `2` | How much warmer than the `collector_boiler_reference` zone collector out must be (°C) |
 | `water_flow_delta` | `15` | Hot water counts as being drawn when `water_out − water_in` is at least this (°C) |
 | `collector_flow_entity` | – | Optional entity (pump switch, flow sensor, binary sensor) that overrides collector flow detection |
 | `water_flow_entity` | – | Optional entity that overrides water flow detection |
 
 Sensors reporting °F are converted to °C.
+
+### Collector heating detection
+
+Without a pump or flow sensor, the card works out from temperatures alone whether the collector is heating the boiler. By default the collector counts as heating when collector out is at least `collector_flow_delta` warmer than collector in.
+
+If the collector-out pipe runs close to the boiler, heat from the boiler can leak into it. At night it then reads warm while collector in is cold, and it looks as if the collector is heating when it isn't. To prevent this, set `collector_boiler_reference` to a boiler zone (usually `boiler_top`). The collector then only counts as heating when collector out is also at least `collector_boiler_delta` warmer than that zone. Pipe that has only been warmed by the boiler can't get warmer than the boiler itself.
+
+If you have a pump, a flow switch or a flow sensor, set `collector_flow_entity` instead. It overrides both checks.
 
 ## How the estimate works
 

@@ -6,7 +6,7 @@
  * No external dependencies – plain Web Components, works with HACS.
  */
 
-const CARD_VERSION = "1.0.0";
+const CARD_VERSION = "1.0.1";
 const CARD_TAG = "solar-water-heater-card";
 const EDITOR_TAG = "solar-water-heater-card-editor";
 
@@ -18,6 +18,8 @@ const DEFAULTS = {
   shower_temp: 40, // °C at the shower head
   cold_water_temp: 15, // °C mains water
   collector_flow_delta: 3, // °C (collector out - in) to consider the loop circulating
+  collector_boiler_reference: "none", // none | boiler_top | boiler_mid_high | boiler_mid_low | boiler_bottom | average
+  collector_boiler_delta: 2, // °C collector out must exceed the reference boiler zone by
   water_flow_delta: 15, // °C (water out - in) to consider hot water being drawn
   max_showers_icons: 8,
 };
@@ -171,7 +173,7 @@ class SolarWaterHeaterCard extends HTMLElement {
   setConfig(config) {
     if (!config) throw new Error("Invalid configuration");
     this._config = { ...DEFAULTS, ...config };
-    for (const k of ["capacity", "shower_volume", "shower_temp", "cold_water_temp", "collector_flow_delta", "water_flow_delta", "max_showers_icons"]) {
+    for (const k of ["capacity", "shower_volume", "shower_temp", "cold_water_temp", "collector_flow_delta", "collector_boiler_delta", "water_flow_delta", "max_showers_icons"]) {
       this._config[k] = Number(this._config[k]);
       if (Number.isNaN(this._config[k])) this._config[k] = DEFAULTS[k];
     }
@@ -206,6 +208,16 @@ class SolarWaterHeaterCard extends HTMLElement {
     const unit = st.attributes && st.attributes.unit_of_measurement;
     if (unit === "°F") v = ((v - 32) * 5) / 9;
     return v;
+  }
+
+  _heaterValue() {
+    const st = this._hass && this._config.heater_entity && this._hass.states[this._config.heater_entity];
+    if (!st) return null;
+    if (/^-?\d+(\.\d+)?$/.test(String(st.state).trim())) {
+      const unit = (st.attributes && st.attributes.unit_of_measurement) || "";
+      return `${st.state}${unit ? " " + unit : ""}`;
+    }
+    return null;
   }
 
   _flowOverride(key) {
@@ -264,9 +276,9 @@ class SolarWaterHeaterCard extends HTMLElement {
       grid.push(`<line x1="${92 - 32 * f}" y1="${y}" x2="${232 + 30 * f}" y2="${y}"/>`);
     }
 
-    const chip = (ref, label, x, y) => `
+    const chip = (ref, label, x, y, w = 100) => `
       <g class="chip" transform="translate(${x},${y})">
-        <rect width="100" height="36" rx="10"/>
+        <rect width="${w}" height="36" rx="10"/>
         <circle data-ref="${ref}-dot" cx="14" cy="18" r="6"/>
         <text class="chip-label" x="26" y="14">${label}</text>
         <text class="chip-value" data-ref="${ref}-val" x="26" y="29">—</text>
@@ -366,11 +378,22 @@ class SolarWaterHeaterCard extends HTMLElement {
                 <g class="thermocline" data-ref="tcl">
                   <path class="tcl-wave" d="${wavePath(B.x0 - 40, B.x1 + 60, 0)}"/>
                 </g>
+                <g class="heater" data-ref="heater">
+                  <g class="heater-bubbles" style="--rise:-22px">
+                    ${[0, 1, 2, 3, 4, 5].map((k) => `<circle class="bubble" cx="${482 + k * 20}" cy="113" r="1.8" style="animation-delay:${(k * 0.45).toFixed(2)}s;animation-duration:1.6s"/>`).join("")}
+                  </g>
+                  <path class="heater-halo" d="M626,117 H472 a3,3 0 0 0 0,6 H626"/>
+                  <path class="heater-rod" d="M626,117 H472 a3,3 0 0 0 0,6 H626"/>
+                </g>
                 ${[1, 2, 3].map((k) => `<line class="zone-sep" x1="${B.x0}" x2="${B.x1 + 30}" y1="${B.y0 + zoneH * k}" y2="${B.y0 + zoneH * k}"/>`).join("")}
               </g>
               <path d="${bodyPath}" fill="url(#shade-${u})" class="shell"/>
               <g clip-path="url(#front-${u})" class="front-bands">${frontBands}</g>
               <ellipse cx="${B.x0}" cy="${(B.y0 + B.y1) / 2}" rx="${B.rxFront}" ry="${BH / 2}" fill="url(#cap-${u})" class="cap"/>
+              <g class="heater-flange" data-ref="heater-flange">
+                <rect x="619" y="111" width="14" height="18" rx="2"/>
+                <path class="bolt" d="M628,113 l-4,7 h3 l-2,6 l5,-8 h-3 z"/>
+              </g>
               ${zoneLabels}
               <text class="caption" x="${(B.x0 + B.x1) / 2}" y="${B.y1 + 18}" text-anchor="middle" data-ref="boiler-caption">Boiler</text>
             </g>
@@ -383,6 +406,7 @@ class SolarWaterHeaterCard extends HTMLElement {
             ${chip("collector_in", "Collector in", 262, 342)}
             ${chip("water_in", "Water in", 476, 342)}
             ${chip("water_out", "Water out", 452, 6)}
+            <g data-ref="heater-chip">${chip("heater", "Electric heater", 405, 218, 122)}</g>
           </svg>
         </div>
 
@@ -483,7 +507,18 @@ class SolarWaterHeaterCard extends HTMLElement {
     // pipes
     const colDelta = t.collector_out !== null && t.collector_in !== null ? t.collector_out - t.collector_in : null;
     let colFlow = this._flowOverride("collector_flow_entity");
-    if (colFlow === undefined) colFlow = colDelta !== null && colDelta >= c.collector_flow_delta;
+    if (colFlow === undefined) {
+      colFlow = colDelta !== null && colDelta >= c.collector_flow_delta;
+      // Optional: collector out must be warmer than the boiler itself (guards against
+      // boiler heat leaking into the collector-out pipe and faking circulation).
+      const ref = c.collector_boiler_reference;
+      if (colFlow && ref && ref !== "none") {
+        const refT = ref === "average" ? m.avg : t[ref];
+        if (refT !== null && refT !== undefined && t.collector_out < refT + c.collector_boiler_delta) colFlow = false;
+      }
+    }
+    const hasHeater = !!c.heater_entity;
+    const heaterOn = hasHeater && this._flowOverride("heater_entity") === true;
     const wDelta = t.water_out !== null && t.water_in !== null ? t.water_out - t.water_in : null;
     let wFlow = this._flowOverride("water_flow_entity");
     if (wFlow === undefined) wFlow = wDelta !== null && wDelta >= c.water_flow_delta;
@@ -503,6 +538,17 @@ class SolarWaterHeaterCard extends HTMLElement {
     setPipe("water_in", wFlow, 1.0);
     setPipe("water_out", wFlow, 1.0);
 
+    // electric heater
+    for (const k of ["heater", "heater-flange", "heater-chip"]) r[k].style.display = hasHeater ? "" : "none";
+    if (hasHeater) {
+      r.heater.classList.toggle("on", heaterOn);
+      r["heater-flange"].classList.toggle("on", heaterOn);
+      const hv = this._heaterValue();
+      const known = !!this._hass.states[c.heater_entity];
+      r["heater-val"].textContent = !known ? "—" : heaterOn ? (hv ? `On · ${hv}` : "On") : "Off";
+      r["heater-dot"].style.fill = heaterOn ? "#ff5722" : "#6b7280";
+    }
+
     // collector glow
     const glow = t.collector_out === null ? 0 : clamp((t.collector_out - 20) / 50, 0, 0.75);
     r["col-glow"].style.fill = tempColor(t.collector_out);
@@ -516,20 +562,15 @@ class SolarWaterHeaterCard extends HTMLElement {
     r.sun.classList.toggle("shining", sunny || colFlow);
 
     // status pill
-    let status = "Idle";
-    let cls = "idle";
-    if (!m.hasData) {
+    const parts = [];
+    if (colFlow) parts.push("Solar heating");
+    if (heaterOn) parts.push("Electric heating");
+    if (wFlow) parts.push("Drawing water");
+    let status = parts.length ? parts.join(" · ") : "Idle";
+    let cls = colFlow ? "heating" : heaterOn ? "electric" : wFlow ? "drawing" : "idle";
+    if (!m.hasData && !parts.length) {
       status = "No data";
       cls = "nodata";
-    } else if (colFlow && wFlow) {
-      status = "Heating · drawing water";
-      cls = "heating";
-    } else if (colFlow) {
-      status = "Heating";
-      cls = "heating";
-    } else if (wFlow) {
-      status = "Drawing water";
-      cls = "drawing";
     }
     r.status.className = `status ${cls}`;
     r["status-text"].textContent = status;
@@ -587,13 +628,15 @@ function escapeHtml(s) {
 const STYLES = `
   :host { --swh-person-on: #f59e0b; --swh-person-off: var(--divider-color, rgba(127,127,127,.3)); }
   ha-card { padding: 12px 14px 10px; overflow: hidden; }
-  .header { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:4px; }
+  .header { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:4px 8px; margin-bottom:4px; }
   .title { font-size: 1.25em; font-weight: 500; color: var(--primary-text-color); }
   .status { display:flex; align-items:center; gap:6px; font-size:.8em; padding:3px 10px; border-radius:999px;
             background: rgba(127,127,127,.15); color: var(--secondary-text-color); white-space:nowrap; }
   .status-dot { width:8px; height:8px; border-radius:50%; background: currentColor; }
   .status.heating { background: rgba(245,158,11,.18); color:#d97706; }
   .status.heating .status-dot { animation: pulse 1.4s ease-in-out infinite; }
+  .status.electric { background: rgba(255,87,34,.18); color:#e64a19; }
+  .status.electric .status-dot { animation: pulse 1.2s ease-in-out infinite; }
   .status.drawing { background: rgba(14,165,233,.18); color:#0284c7; }
   .status.drawing .status-dot { animation: pulse 1s ease-in-out infinite; }
   .scene svg { width:100%; height:auto; display:block; }
@@ -643,6 +686,15 @@ const STYLES = `
   .bubble { fill: rgba(255,255,255,.75); animation: rise 3.2s ease-in infinite; }
   .tcl-wave { fill:none; stroke: rgba(255,255,255,.85); stroke-width: 2; animation: wave 2.2s linear infinite; }
 
+  .heater-rod { fill:none; stroke:#cbd5e1; stroke-width:4; stroke-linecap:round; transition: stroke 1s; }
+  .heater-halo { fill:none; stroke:#ff5722; stroke-width:14; stroke-linecap:round; opacity:0; filter: blur(3px); transition: opacity 1s; }
+  .heater.on .heater-halo { opacity:.55; animation: halo 1.4s ease-in-out infinite alternate; }
+  .heater-bubbles { opacity:0; transition: opacity 1s; }
+  .heater.on .heater-rod { stroke:#ff5722; animation: glow 1.4s ease-in-out infinite alternate; }
+  .heater.on .heater-bubbles { opacity:1; }
+  .heater-flange rect { fill:#6b7280; stroke:#4b5563; }
+  .heater-flange .bolt { fill:#d1d5db; transition: fill 1s; }
+  .heater-flange.on .bolt { fill:#ffc107; filter: drop-shadow(0 0 3px rgba(255,193,7,.9)); }
   .stats { display:grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 6px; }
   .stat { background: rgba(127,127,127,.08); border-radius: 12px; padding: 8px 10px; min-width:0; }
   .stat.showers { grid-column: 1 / -1; display:flex; align-items:center; justify-content:space-between; gap: 12px; flex-wrap: wrap; }
@@ -660,6 +712,8 @@ const STYLES = `
   .bar-fill { height:100%; width:0; border-radius:3px; transition: width 1.5s, background 1.5s; }
   .footnote { font-size: .7em; color: var(--secondary-text-color); margin-top: 8px; opacity:.8; }
 
+  @keyframes halo { from { opacity:.3; } to { opacity:.7; } }
+  @keyframes glow { from { filter: drop-shadow(0 0 1px #ff3d00); stroke:#ff7043; } to { filter: drop-shadow(0 0 5px #ff3d00); stroke:#ffab00; } }
   @keyframes flow { to { stroke-dashoffset: -16; } }
   @keyframes spin { to { transform: rotate(360deg); } }
   @keyframes pulse { 50% { opacity: .3; } }
@@ -671,7 +725,7 @@ const STYLES = `
   .sun .rays { transform-box: fill-box; transform-origin: center; }
 
   @media (prefers-reduced-motion: reduce) {
-    .pipe-flow, .sun .rays, .shimmer, .bubble, .tcl-wave, .col-shine, .status-dot { animation: none !important; }
+    .heater-rod, .heater-halo, .pipe-flow, .sun .rays, .shimmer, .bubble, .tcl-wave, .col-shine, .status-dot { animation: none !important; }
   }
 `;
 
@@ -758,12 +812,46 @@ const EDITOR_SCHEMA = [
     type: "expandable",
     flatten: true,
     name: "",
-    title: "Flow detection (animation)",
+    title: "Electric heater",
+    icon: "mdi:flash",
+    schema: [{ name: "heater_entity", selector: ANY_ENTITY_SEL }],
+  },
+  {
+    type: "expandable",
+    flatten: true,
+    name: "",
+    title: "Collector heating detection",
+    icon: "mdi:solar-panel",
+    schema: [
+      { name: "collector_flow_delta", selector: num(0, 40, 0.5, "°C") },
+      {
+        name: "collector_boiler_reference",
+        selector: {
+          select: {
+            mode: "dropdown",
+            options: [
+              { value: "none", label: "Don't compare with the boiler" },
+              { value: "boiler_top", label: "Boiler – top" },
+              { value: "boiler_mid_high", label: "Boiler – middle-up" },
+              { value: "boiler_mid_low", label: "Boiler – middle-low" },
+              { value: "boiler_bottom", label: "Boiler – bottom" },
+              { value: "average", label: "Boiler – average" },
+            ],
+          },
+        },
+      },
+      { name: "collector_boiler_delta", selector: num(0, 30, 0.5, "°C") },
+      { name: "collector_flow_entity", selector: ANY_ENTITY_SEL },
+    ],
+  },
+  {
+    type: "expandable",
+    flatten: true,
+    name: "",
+    title: "Water draw detection",
     icon: "mdi:waves-arrow-right",
     schema: [
-      { name: "collector_flow_delta", selector: num(0, 30, 0.5, "°C") },
       { name: "water_flow_delta", selector: num(0, 60, 0.5, "°C") },
-      { name: "collector_flow_entity", selector: ANY_ENTITY_SEL },
       { name: "water_flow_entity", selector: ANY_ENTITY_SEL },
     ],
   },
@@ -787,7 +875,10 @@ const LABELS = {
   shower_temp: "Shower temperature",
   cold_water_temp: "Mains (cold) water temperature",
   max_showers_icons: "Max person icons",
-  collector_flow_delta: "Collector loop active when out − in ≥",
+  heater_entity: "Heater entity (switch, binary sensor or power sensor)",
+  collector_flow_delta: "Heating when collector out − in ≥",
+  collector_boiler_reference: "Also require collector out to be warmer than",
+  collector_boiler_delta: "…by at least",
   water_flow_delta: "Water draw active when out − in ≥",
   collector_flow_entity: "Collector flow entity (optional override)",
   water_flow_entity: "Water flow entity (optional override)",
