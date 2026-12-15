@@ -22,9 +22,10 @@ The card is a single JavaScript file with no dependencies. It works with light a
 
 ### HACS (recommended)
 
-1. In HACS, open the menu (⋮) and choose **Custom repositories**.
-2. Add this repository's GitHub URL with the type **Dashboard** (called "Lovelace" or "Plugin" in older HACS versions).
-3. Search for **Solar Water Heater Card**, install it, and reload the browser.
+[![Open your Home Assistant instance and open this repository in HACS.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=JohnDepon&repository=Solar-Water-Heater-HomeAssistant-Card&category=plugin)
+
+1. Click the button above. It opens HACS in your Home Assistant with this repository filled in. Or, in HACS, open the menu (⋮), choose **Custom repositories**, and add `https://github.com/JohnDepon/Solar-Water-Heater-HomeAssistant-Card` with the type **Dashboard** (called "Lovelace" or "Plugin" in older HACS versions).
+2. Download **Solar Water Heater Card** and reload the browser.
 
 HACS adds the dashboard resource automatically.
 
